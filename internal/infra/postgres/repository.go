@@ -116,8 +116,18 @@ func (r *sessionRepository) GetByOrderID(ctx context.Context, id string) (*domai
 	return session(x), nil
 }
 func (r *sessionRepository) UpdateStatus(ctx context.Context, id, status string) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE order_saga_sessions SET status=$1,updated_at=$2 WHERE saga_id=$3`, status, time.Now().UTC(), id)
-	return err
+	result, err := r.db.ExecContext(ctx, `UPDATE order_saga_sessions SET status=$1,updated_at=$2 WHERE saga_id=$3`, status, time.Now().UTC(), id)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 0 {
+		return domain.ErrSessionNotFound
+	}
+	return nil
 }
 func (r *stepRepository) Create(ctx context.Context, s domain.Step) (*domain.Step, error) {
 	now := time.Now().UTC()
