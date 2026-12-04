@@ -26,6 +26,7 @@ type broker struct {
 	group, deadLetter string
 	mu                sync.Mutex
 	readers           []*kafka.Reader
+	retryWorkers      resilience.KafkaRetryQueueWorkers
 }
 
 const recoveryMaxAttempts = 6
@@ -83,10 +84,8 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 	if strings.TrimSpace(cfg.GroupID) != "" {
 		groupID = strings.TrimSpace(cfg.GroupID)
 	}
-	go func() {
-		_ = (resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: groupID, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}).Run(ctx)
-	}()
-	r := kafka.NewReader(kafka.ReaderConfig{
+	b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: groupID, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, nil)
+	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{
 		Brokers:     b.brokers,
 		Dialer:      &kafka.Dialer{Timeout: 10 * time.Second, DualStack: true},
 		Topic:       cfg.Subject,
@@ -95,7 +94,7 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 		MaxBytes:    10e6,
 		MaxWait:     50 * time.Millisecond,
 		StartOffset: kafka.FirstOffset,
-	})
+	}))
 	b.mu.Lock()
 	b.readers = append(b.readers, r)
 	b.mu.Unlock()

@@ -12,8 +12,9 @@ import (
 )
 
 type testBroker struct {
-	mu        sync.Mutex
-	published []publishedMessage
+	mu         sync.Mutex
+	published  []publishedMessage
+	publishErr error
 }
 
 type publishedMessage struct {
@@ -24,6 +25,9 @@ type publishedMessage struct {
 func (b *testBroker) Publish(_ context.Context, subject string, payload []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.publishErr != nil {
+		return b.publishErr
+	}
 	b.published = append(b.published, publishedMessage{subject: subject, payload: append([]byte(nil), payload...)})
 	return nil
 }
@@ -35,7 +39,8 @@ func (b *testBroker) RunPullConsumer(context.Context, config.PullConsumerConfig,
 func (b *testBroker) Close() {}
 
 type testSessions struct {
-	session *domain.Session
+	session   *domain.Session
+	updateErr error
 }
 
 func (r *testSessions) Create(context.Context, domain.Session) (*domain.Session, error) {
@@ -48,10 +53,97 @@ func (r *testSessions) GetByOrderID(context.Context, string) (*domain.Session, e
 	return nil, domain.ErrSessionNotFound
 }
 func (r *testSessions) UpdateStatus(_ context.Context, _ string, status string) error {
+	if r.updateErr != nil {
+		return r.updateErr
+	}
 	if r.session != nil {
 		r.session.Status = status
 	}
 	return nil
+}
+
+func TestDeliverOrderReturnsSagaStatusPersistenceFailure(t *testing.T) {
+	logger, err := logging.New("order-saga-service", "test", "debug")
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	writeErr := context.DeadlineExceeded
+	sessions := &testSessions{updateErr: writeErr}
+	orders := &testOrders{lifecycleSnapshot: &OrderLifecycleSnapshot{
+		OrderID: "order-1", SagaID: "saga-1", BuyerID: "buyer-1", SellerID: "seller-1",
+		Status: domain.SessionStatusFunded,
+	}}
+	svc, err := New(sessions, &testSteps{}, &testGigClient{}, &testAuthClient{}, orders, &testPayments{}, &testBroker{}, config.NATSConfig{}, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = svc.DeliverOrder(context.Background(), DeliverOrderCommand{OrderID: "order-1", SellerID: "seller-1", Message: "delivery"})
+	if err != writeErr {
+		t.Fatalf("DeliverOrder error = %v, want %v", err, writeErr)
+	}
+	if len(orders.saveDeliveryCalls) != 1 {
+		t.Fatalf("SaveDelivery calls = %d, want 1", len(orders.saveDeliveryCalls))
+	}
+}
+
+func TestRequestRevisionReturnsSagaStatusPersistenceFailure(t *testing.T) {
+	logger, err := logging.New("order-saga-service", "test", "debug")
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	writeErr := context.DeadlineExceeded
+	sessions := &testSessions{updateErr: writeErr}
+	orders := &testOrders{lifecycleSnapshot: &OrderLifecycleSnapshot{
+		OrderID: "order-1", SagaID: "saga-1", BuyerID: "buyer-1", SellerID: "seller-1",
+		Status: domain.SessionStatusDelivered,
+	}}
+	svc, err := New(sessions, &testSteps{}, &testGigClient{}, &testAuthClient{}, orders, &testPayments{}, &testBroker{}, config.NATSConfig{}, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = svc.RequestRevision(context.Background(), RequestRevisionCommand{OrderID: "order-1", BuyerID: "buyer-1", Reason: "revision"})
+	if err != writeErr {
+		t.Fatalf("RequestRevision error = %v, want %v", err, writeErr)
+	}
+	if len(orders.revisionCalls) != 1 {
+		t.Fatalf("RequestRevision calls = %d, want 1", len(orders.revisionCalls))
+	}
+}
+
+func TestHandleReleaseFundsReturnsRealtimePublishFailureForRecoveredRelease(t *testing.T) {
+	logger, err := logging.New("order-saga-service", "test", "debug")
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	publishErr := context.DeadlineExceeded
+	broker := &testBroker{publishErr: publishErr}
+	orders := &testOrders{lifecycleSnapshot: &OrderLifecycleSnapshot{
+		OrderID: "order-1", SagaID: "saga-1", BuyerID: "buyer-1", SellerID: "seller-1",
+		GigID: "gig-1", GigTitle: "Logo design", PackageTitle: "Pro", Currency: "USD",
+		Status: domain.SessionStatusReleasePending,
+	}}
+	payments := &testPayments{recovery: &GetReleaseByOrderResult{
+		OrderID: "order-1", PaymentReleaseID: "release-1", Status: "released",
+	}}
+	svc, err := New(&testSessions{}, &testSteps{}, &testGigClient{}, &testAuthClient{}, orders,
+		payments, broker, config.NATSConfig{}, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	err = svc.HandleReleaseFunds(context.Background(), "order-1")
+	if err != publishErr {
+		t.Fatalf("HandleReleaseFunds error = %v, want realtime publish error %v", err, publishErr)
+	}
+
+	broker.publishErr = nil
+	orders.lifecycleSnapshot.Status = domain.SessionStatusCompleted
+	if err := svc.HandleReleaseFunds(context.Background(), "order-1"); err != nil {
+		t.Fatalf("HandleReleaseFunds retry after persisted completion: %v", err)
+	}
+	if len(broker.published) == 0 {
+		t.Fatal("completion retry published no lifecycle notifications")
+	}
 }
 
 type testSteps struct {
@@ -79,6 +171,7 @@ type testOrders struct {
 	markReleaseFailedCalls  []MarkReleaseFailedCommand
 	markReleasePendingCalls []MarkReleasePendingCommand
 	saveDeliveryCalls       []SaveDeliveryCommand
+	revisionCalls           []RequestRevisionCommand
 	openDisputeCalls        []OpenDisputeCommand
 	markOrderCompletedErr   error
 	markPaymentFailedErr    error
@@ -142,7 +235,8 @@ func (r *testOrders) MarkReleasePending(_ context.Context, cmd MarkReleasePendin
 	}
 	return &MarkReleasePendingResult{OrderID: cmd.OrderID, Status: domain.SessionStatusReleasePending}, nil
 }
-func (r *testOrders) RequestRevision(context.Context, RequestRevisionCommand) (*RequestRevisionResult, error) {
+func (r *testOrders) RequestRevision(_ context.Context, cmd RequestRevisionCommand) (*RequestRevisionResult, error) {
+	r.revisionCalls = append(r.revisionCalls, cmd)
 	return nil, nil
 }
 func (r *testOrders) OpenDispute(_ context.Context, cmd OpenDisputeCommand) (*OpenDisputeResult, error) {
