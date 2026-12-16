@@ -31,17 +31,17 @@ var _ = Describe("Service", func() {
 		Expect(err).NotTo(HaveOccurred())
 		broker = &testBroker{}
 		sess = &testSessions{session: &domain.Session{
-			SagaID:               "saga-1",
-			OrderID:              "order-1",
-			BuyerID:              "buyer-1",
-			BuyerEmail:           "buyer@example.com",
-			GigTitle:             "Logo design",
-			PackageTier:          "Pro",
-			PackageDescription:   "Fast delivery",
-			PackageDeliveryDays:  3,
-			PriceCents:           2599,
-			Currency:             "USD",
-			Status:               domain.SessionStatusPendingPayment,
+			SagaID:              "saga-1",
+			OrderID:             "order-1",
+			BuyerID:             "buyer-1",
+			BuyerEmail:          "buyer@example.com",
+			GigTitle:            "Logo design",
+			PackageTier:         "Pro",
+			PackageDescription:  "Fast delivery",
+			PackageDeliveryDays: 3,
+			PriceCents:          2599,
+			Currency:            "USD",
+			Status:              domain.SessionStatusPendingPayment,
 		}}
 		steps = &testSteps{}
 		orders = &testOrders{lifecycleSnapshot: &OrderLifecycleSnapshot{
@@ -178,6 +178,7 @@ var _ = Describe("Service", func() {
 
 	It("does nothing when the order is already completed", func() {
 		orders.lifecycleSnapshot.Status = domain.SessionStatusCompleted
+		steps.statusByKey = map[string]string{domain.StepKeyAcceptDelivery: domain.StepStatusCompleted}
 
 		err := svc.HandleReleaseFunds(ctx, "order-1")
 		Expect(err).NotTo(HaveOccurred())

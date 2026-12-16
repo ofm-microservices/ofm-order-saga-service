@@ -165,9 +165,17 @@ func (s *service) StartOrder(ctx context.Context, cmd StartOrderCommand) (*Start
 	if cmd.RequestedAt == "" {
 		cmd.RequestedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	snapshot, err := s.gigs.GetOrderStartSnapshot(ctx, cmd.GigID, cmd.PackageID)
-	if err != nil {
-		return nil, err
+	snapshot := cmd.Snapshot
+	if snapshot == nil {
+		var err error
+		snapshot, err = s.gigs.GetOrderStartSnapshot(ctx, cmd.GigID, cmd.PackageID)
+		if err != nil {
+			return nil, err
+		}
+	} else if strings.TrimSpace(snapshot.GigID) != strings.TrimSpace(cmd.GigID) ||
+		strings.TrimSpace(snapshot.PackageID) != strings.TrimSpace(cmd.PackageID) ||
+		strings.TrimSpace(snapshot.SellerID) == "" || !snapshot.GigPublished || !snapshot.PackageAvailable {
+		return nil, ErrInvalidOrderSnapshot
 	}
 	if snapshot == nil {
 		return nil, ErrInvalidOrderSnapshot
@@ -210,7 +218,20 @@ func (s *service) StartOrder(ctx context.Context, cmd StartOrderCommand) (*Start
 		Status:              domain.SessionStatusStarted,
 	}
 	if _, err := s.sessions.Create(ctx, session); err != nil {
-		return nil, err
+		stored, lookupErr := s.sessions.GetByID(ctx, cmd.SagaID)
+		if lookupErr != nil {
+			return nil, err
+		}
+		if stored.SagaID != session.SagaID || stored.OrderID != session.OrderID ||
+			stored.BuyerID != session.BuyerID || stored.SellerID != session.SellerID ||
+			stored.SellerUsername != session.SellerUsername || stored.BuyerEmail != session.BuyerEmail ||
+			stored.GigID != session.GigID || stored.GigTitle != session.GigTitle ||
+			stored.PictureFileID != session.PictureFileID || stored.PackageID != session.PackageID ||
+			stored.PackageTier != session.PackageTier || stored.PackageDescription != session.PackageDescription ||
+			stored.PackageDeliveryDays != session.PackageDeliveryDays || stored.PriceCents != session.PriceCents ||
+			stored.Currency != session.Currency {
+			return nil, ErrStartOrderConflict
+		}
 	}
 	_ = s.sessions.UpdateStatus(ctx, cmd.SagaID, domain.SessionStatusRequirementsPending)
 	if _, err := s.orders.CreateDraftOrder(ctx, CreateDraftOrderCommand{
@@ -232,7 +253,15 @@ func (s *service) StartOrder(ctx context.Context, cmd StartOrderCommand) (*Start
 		IdempotencyKey:      cmd.IdempotencyKey,
 		RequestedAt:         cmd.RequestedAt,
 	}); err != nil {
-		return nil, err
+		persisted, verifyErr := s.orders.GetOrderLifecycleSnapshot(ctx, cmd.OrderID)
+		if verifyErr != nil {
+			return nil, err
+		}
+		if persisted == nil || persisted.OrderID != cmd.OrderID || persisted.SagaID != cmd.SagaID ||
+			persisted.BuyerID != cmd.BuyerID || persisted.SellerID != snapshot.SellerID ||
+			persisted.GigID != snapshot.GigID || persisted.PackageID != snapshot.PackageID {
+			return nil, ErrStartOrderConflict
+		}
 	}
 	if err := s.publishChatCreate(ctx, cmd.OrderID, cmd.BuyerID, snapshot.SellerID); err != nil {
 		return nil, err
@@ -409,7 +438,9 @@ func (s *service) DeliverOrder(ctx context.Context, cmd DeliverOrderCommand) (*D
 	}); err != nil {
 		return nil, err
 	}
-	_ = s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusDelivered)
+	if err := s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusDelivered); err != nil {
+		return nil, err
+	}
 	if err := s.publishOrderLifecycle(ctx, snap.SagaID, domain.StepKeyDeliverOrder, domain.SessionStatusDelivered, "order_delivered", "order.delivered", "Your delivery has been submitted.", "success", snap, cmd.SellerID, false); err != nil {
 		s.log.Warn("failed to publish order delivery lifecycle notification",
 			logging.Operation("order.delivery.notification"),
@@ -471,9 +502,15 @@ func (s *service) HandleReleaseFunds(ctx context.Context, orderID string) error 
 		return err
 	}
 	if snap.Status == domain.SessionStatusCompleted {
-		return nil
+		step, err := s.ensureNotificationStep(ctx, snap.SagaID, domain.StepKeyAcceptDelivery)
+		if err != nil {
+			return err
+		}
+		if step.Status == domain.StepStatusCompleted {
+			return nil
+		}
 	}
-	if snap.Status != domain.SessionStatusReleasePending && snap.Status != domain.SessionStatusDelivered {
+	if snap.Status != domain.SessionStatusReleasePending && snap.Status != domain.SessionStatusDelivered && snap.Status != domain.SessionStatusCompleted {
 		return ErrOrderNotAcceptable
 	}
 	releaseState, err := s.payments.GetReleaseByOrderID(ctx, snap.OrderID)
@@ -484,11 +521,21 @@ func (s *service) HandleReleaseFunds(ctx context.Context, orderID string) error 
 		if err := s.steps.UpdateStatus(ctx, snap.SagaID, domain.StepKeyReleaseFunds, domain.StepStatusCompleted); err != nil {
 			return err
 		}
-		_ = s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusCompleted)
-		_ = s.publishOrderLifecycle(ctx, snap.SagaID, domain.StepKeyAcceptDelivery, domain.SessionStatusCompleted, "order_completed", "order.completed", "Your order has been completed.", "success", snap, snap.BuyerID, true)
-		_ = s.publishLifecycleMail(ctx, snap, domain.SessionStatusCompleted, snap.BuyerID, "order_completed_buyer", "order_completed", "Your order has been completed.")
-		_ = s.publishLifecycleMail(ctx, snap, domain.SessionStatusCompleted, snap.SellerID, "order_completed_seller", "order_completed", "The buyer accepted the delivery and funds were released.")
-		_ = s.publishChatClose(ctx, snap.OrderID, "order_completed")
+		if err := s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusCompleted); err != nil {
+			return err
+		}
+		if err := s.publishOrderLifecycle(ctx, snap.SagaID, domain.StepKeyAcceptDelivery, domain.SessionStatusCompleted, "order_completed", "order.completed", "Your order has been completed.", "success", snap, snap.BuyerID, true); err != nil {
+			return err
+		}
+		if err := s.publishLifecycleMail(ctx, snap, domain.SessionStatusCompleted, snap.BuyerID, "order_completed_buyer", "order_completed", "Your order has been completed."); err != nil {
+			return err
+		}
+		if err := s.publishLifecycleMail(ctx, snap, domain.SessionStatusCompleted, snap.SellerID, "order_completed_seller", "order_completed", "The buyer accepted the delivery and funds were released."); err != nil {
+			return err
+		}
+		if err := s.publishChatClose(ctx, snap.OrderID, "order_completed"); err != nil {
+			return err
+		}
 		s.log.Info("order completed",
 			logging.Operation("order.completed"),
 			logging.String("order_id", snap.OrderID),
@@ -496,8 +543,7 @@ func (s *service) HandleReleaseFunds(ctx context.Context, orderID string) error 
 			logging.String("buyer_id", snap.BuyerID),
 			logging.String("seller_id", snap.SellerID),
 		)
-		_ = s.publishReviewPrompt(ctx, snap)
-		return nil
+		return s.publishReviewPrompt(ctx, snap)
 	}
 	releaseResult, err := s.payments.ReleaseFunds(ctx, ReleaseFundsCommand{
 		OrderID:        snap.OrderID,
@@ -517,7 +563,9 @@ func (s *service) HandleReleaseFunds(ctx context.Context, orderID string) error 
 	if err := s.steps.UpdateStatus(ctx, snap.SagaID, domain.StepKeyReleaseFunds, domain.StepStatusCompleted); err != nil {
 		return err
 	}
-	_ = s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusCompleted)
+	if err := s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusCompleted); err != nil {
+		return err
+	}
 	if err := s.publishOrderLifecycle(ctx, snap.SagaID, domain.StepKeyAcceptDelivery, domain.SessionStatusCompleted, "order_completed", "order.completed", "Your order has been completed.", "success", snap, snap.BuyerID, true); err != nil {
 		return err
 	}
@@ -565,7 +613,9 @@ func (s *service) RequestRevision(ctx context.Context, cmd RequestRevisionComman
 	}); err != nil {
 		return nil, err
 	}
-	_ = s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusRevisionRequested)
+	if err := s.sessions.UpdateStatus(ctx, snap.SagaID, domain.SessionStatusRevisionRequested); err != nil {
+		return nil, err
+	}
 	if err := s.publishOrderLifecycle(ctx, snap.SagaID, domain.StepKeyRequestRevision, domain.SessionStatusRevisionRequested, "order_revision_requested", "order.revision_requested", "The buyer requested a revision.", "warning", snap, snap.SellerID, false); err != nil {
 		return nil, err
 	}
