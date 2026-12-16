@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	app "order-saga-service/internal/application"
 
@@ -17,9 +18,10 @@ import (
 )
 
 type client struct {
-	conn *grpcpkg.ClientConn
-	cl   gigv1.GigCommandServiceClient
-	log  logging.Logger
+	conn                      *grpcpkg.ClientConn
+	cl                        gigv1.GigCommandServiceClient
+	log                       logging.Logger
+	orderStartSnapshotTimeout time.Duration
 }
 
 // New constructs the gig-service gRPC client used by the saga.
@@ -29,6 +31,9 @@ func New(cfg Config, log Logger) (Client, error) {
 	}
 	if log == nil {
 		return nil, ErrNilLogger
+	}
+	if cfg.OrderStartSnapshotTimeout <= 0 {
+		cfg.OrderStartSnapshotTimeout = 200 * time.Millisecond
 	}
 
 	conn, err := grpcpkg.NewClient(
@@ -41,13 +46,16 @@ func New(cfg Config, log Logger) (Client, error) {
 	}
 
 	return &client{
-		conn: conn,
-		cl:   gigv1.NewGigCommandServiceClient(conn),
-		log:  log.With(logging.String("module", "gig-service-client"), logging.String("address", cfg.Address)),
+		conn:                      conn,
+		cl:                        gigv1.NewGigCommandServiceClient(conn),
+		log:                       log.With(logging.String("module", "gig-service-client"), logging.String("address", cfg.Address)),
+		orderStartSnapshotTimeout: cfg.OrderStartSnapshotTimeout,
 	}, nil
 }
 
 func (c *client) GetOrderStartSnapshot(ctx context.Context, gigID, packageID string) (*app.OrderStartSnapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.orderStartSnapshotTimeout)
+	defer cancel()
 	res, err := c.cl.GetOrderStartSnapshot(ctx, &gigv1.GetOrderStartSnapshotRequest{
 		GigId:     gigID,
 		PackageId: packageID,

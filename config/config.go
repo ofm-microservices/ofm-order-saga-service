@@ -14,6 +14,8 @@ type Config struct {
 	File    FileServiceConfig    `envPrefix:"FILE_SERVICE_"`
 	Kafka   KafkaConfig          `envPrefix:"KAFKA_"`
 	Metrics MetricsConfig
+	// Tracing controls OTLP trace export and sampling for the service.
+	Tracing TracingConfig
 }
 
 // MetricsConfig controls the Prometheus endpoint owned by order-saga-service.

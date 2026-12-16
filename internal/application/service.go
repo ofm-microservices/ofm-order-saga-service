@@ -165,9 +165,17 @@ func (s *service) StartOrder(ctx context.Context, cmd StartOrderCommand) (*Start
 	if cmd.RequestedAt == "" {
 		cmd.RequestedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	snapshot, err := s.gigs.GetOrderStartSnapshot(ctx, cmd.GigID, cmd.PackageID)
-	if err != nil {
-		return nil, err
+	snapshot := cmd.Snapshot
+	if snapshot == nil {
+		var err error
+		snapshot, err = s.gigs.GetOrderStartSnapshot(ctx, cmd.GigID, cmd.PackageID)
+		if err != nil {
+			return nil, err
+		}
+	} else if strings.TrimSpace(snapshot.GigID) != strings.TrimSpace(cmd.GigID) ||
+		strings.TrimSpace(snapshot.PackageID) != strings.TrimSpace(cmd.PackageID) ||
+		strings.TrimSpace(snapshot.SellerID) == "" || !snapshot.GigPublished || !snapshot.PackageAvailable {
+		return nil, ErrInvalidOrderSnapshot
 	}
 	if snapshot == nil {
 		return nil, ErrInvalidOrderSnapshot
@@ -210,7 +218,20 @@ func (s *service) StartOrder(ctx context.Context, cmd StartOrderCommand) (*Start
 		Status:              domain.SessionStatusStarted,
 	}
 	if _, err := s.sessions.Create(ctx, session); err != nil {
-		return nil, err
+		stored, lookupErr := s.sessions.GetByID(ctx, cmd.SagaID)
+		if lookupErr != nil {
+			return nil, err
+		}
+		if stored.SagaID != session.SagaID || stored.OrderID != session.OrderID ||
+			stored.BuyerID != session.BuyerID || stored.SellerID != session.SellerID ||
+			stored.SellerUsername != session.SellerUsername || stored.BuyerEmail != session.BuyerEmail ||
+			stored.GigID != session.GigID || stored.GigTitle != session.GigTitle ||
+			stored.PictureFileID != session.PictureFileID || stored.PackageID != session.PackageID ||
+			stored.PackageTier != session.PackageTier || stored.PackageDescription != session.PackageDescription ||
+			stored.PackageDeliveryDays != session.PackageDeliveryDays || stored.PriceCents != session.PriceCents ||
+			stored.Currency != session.Currency {
+			return nil, ErrStartOrderConflict
+		}
 	}
 	_ = s.sessions.UpdateStatus(ctx, cmd.SagaID, domain.SessionStatusRequirementsPending)
 	if _, err := s.orders.CreateDraftOrder(ctx, CreateDraftOrderCommand{
@@ -232,7 +253,15 @@ func (s *service) StartOrder(ctx context.Context, cmd StartOrderCommand) (*Start
 		IdempotencyKey:      cmd.IdempotencyKey,
 		RequestedAt:         cmd.RequestedAt,
 	}); err != nil {
-		return nil, err
+		persisted, verifyErr := s.orders.GetOrderLifecycleSnapshot(ctx, cmd.OrderID)
+		if verifyErr != nil {
+			return nil, err
+		}
+		if persisted == nil || persisted.OrderID != cmd.OrderID || persisted.SagaID != cmd.SagaID ||
+			persisted.BuyerID != cmd.BuyerID || persisted.SellerID != snapshot.SellerID ||
+			persisted.GigID != snapshot.GigID || persisted.PackageID != snapshot.PackageID {
+			return nil, ErrStartOrderConflict
+		}
 	}
 	if err := s.publishChatCreate(ctx, cmd.OrderID, cmd.BuyerID, snapshot.SellerID); err != nil {
 		return nil, err
