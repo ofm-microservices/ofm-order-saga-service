@@ -23,6 +23,8 @@ var (
 	ErrPublishCommand = errors.New("publish command failed")
 	// ErrInvalidOrderSnapshot reports an invalid gig snapshot response.
 	ErrInvalidOrderSnapshot = errors.New("invalid order snapshot")
+	// ErrStartOrderConflict reports reuse of a saga ID for a different order start command.
+	ErrStartOrderConflict = errors.New("order start saga identity conflicts with persisted session")
 	// ErrGigProjectionNotReady reports that the gig exists but its read model
 	// has not received all fallback projections required to start an order.
 	ErrGigProjectionNotReady = errors.New("gig projection is not ready")

@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"time"
 
 	"github.com/ofm-microservices/ofm-common/pkg/logging"
 	app "order-saga-service/internal/application"
@@ -12,7 +13,8 @@ type Logger = logging.Logger
 
 // Config carries the gig-service gRPC target.
 type Config struct {
-	Address string
+	Address                   string
+	OrderStartSnapshotTimeout time.Duration
 }
 
 // Client resolves the published gig snapshot required by the order saga.

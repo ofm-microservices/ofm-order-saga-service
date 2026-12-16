@@ -63,26 +63,27 @@ func (b *broker) Subscribe(ctx context.Context, subject string, handler eb.Messa
 }
 
 func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerConfig, handler eb.MessageHandler) error {
+	groupID := strings.TrimSpace(b.group) + "-" + strings.TrimSpace(cfg.Subject)
+	if strings.TrimSpace(cfg.GroupID) != "" {
+		groupID = strings.TrimSpace(cfg.GroupID)
+	}
 	if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
-		if err := ensureRecoveryTopic(ctx, b.brokers, cfg.Subject); err != nil {
-			return fmt.Errorf("ensure recovery topic %q: %w", cfg.Subject, err)
-		}
-		if strings.TrimSpace(cfg.DeadLetterSubject) != "" {
-			if err := ensureRecoveryTopic(ctx, b.brokers, cfg.DeadLetterSubject); err != nil {
-				return fmt.Errorf("ensure recovery dead-letter topic %q: %w", cfg.DeadLetterSubject, err)
+		for _, topic := range []string{
+			cfg.Subject,
+			resilience.RetryTopic(groupID),
+			resilience.DeadLetterTopic(groupID),
+		} {
+			if err := ensureRecoveryTopic(ctx, b.brokers, topic); err != nil {
+				return fmt.Errorf("ensure recovery topic %q: %w", topic, err)
 			}
 		}
+		b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: groupID, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, nil)
 	}
 	// Each saga topic needs its own consumer group. Reusing one group for all
 	// command/result topics leaves kafka-go with stale coordinator metadata after
 	// broker changes and can surface as attempts to dial 127.0.0.1:9092.
-	groupID := strings.TrimSpace(b.group) + "-" + strings.TrimSpace(cfg.Subject)
-	if strings.TrimSpace(cfg.GroupID) != "" && !strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
-		groupID = strings.TrimSpace(cfg.GroupID)
-		return b.runExplicitConsumerGroup(ctx, cfg, handler, groupID)
-	}
 	if strings.TrimSpace(cfg.GroupID) != "" {
-		groupID = strings.TrimSpace(cfg.GroupID)
+		return b.runExplicitConsumerGroup(ctx, cfg, handler, groupID)
 	}
 	b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: groupID, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, nil)
 	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{
@@ -107,7 +108,15 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 		attempts := retryAttempt(msg.Headers)
 		payload, _, unwrapErr := commonevents.Unwrap(msg.Value)
 		if unwrapErr != nil {
-			return b.deadLetterMessage(ctx, cfg.Subject, msg, attempts, unwrapErr)
+			if err := resilience.CommitAfterDeadLetter(ctx,
+				func(commitCtx context.Context) error {
+					return b.deadLetterMessage(commitCtx, cfg.Subject, msg, attempts, unwrapErr)
+				},
+				func(commitCtx context.Context) error { return r.CommitMessages(commitCtx, msg) },
+			); err != nil {
+				return err
+			}
+			continue
 		}
 		transportkafka.Consumed(cfg.Subject, msg.Partition, msg.Offset, attempts, payload)
 		if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
@@ -245,21 +254,37 @@ func (b *broker) runExplicitConsumerGroup(ctx context.Context, cfg config.PullCo
 							return handler(kafkaprop.Context(messageCtx, message.Headers), cfg.Subject, payload)
 						})
 						if handleErr != nil {
-							deadLetterTopic := b.deadLetter
-							if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
-								deadLetterTopic = strings.TrimSpace(cfg.GroupID) + ".dead-letter"
-							}
-							payload, marshalErr := resilience.MarshalDLQ(resilience.DLQRecord{
-								OriginalKey: message.Key, OriginalValue: message.Value, OriginalTopic: message.Topic,
-								OriginalPartition: message.Partition, OriginalOffset: message.Offset,
-								ErrorClass: fmt.Sprintf("%T", handleErr), Error: handleErr.Error(), FailedAt: time.Now().UTC(),
-							})
-							if marshalErr == nil {
+							if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") && recoveryFailureCanRetry(handleErr, retryAttempt(message.Headers)) {
+								writer := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: resilience.RetryTopic(groupID), WriteTimeout: 5 * time.Second}
+								queueErr := (resilience.KafkaRetryQueue{Writer: writer}).Enqueue(genCtx, message, cfg.Subject, retryAttempt(message.Headers)+1, handleErr)
+								_ = writer.Close()
+								if queueErr != nil {
+									log.Printf("order-saga recovery retry enqueue failed topic=%s partition=%d offset=%d: %v", cfg.Subject, message.Partition, message.Offset, queueErr)
+									return
+								}
+							} else {
+								deadLetterTopic := strings.TrimSpace(cfg.DeadLetterSubject)
+								if deadLetterTopic == "" {
+									deadLetterTopic = resilience.DeadLetterTopic(groupID)
+								}
+								payload, marshalErr := resilience.MarshalDLQ(resilience.DLQRecord{
+									OriginalKey: message.Key, OriginalValue: message.Value, OriginalTopic: message.Topic,
+									OriginalPartition: message.Partition, OriginalOffset: message.Offset,
+									Attempts: retryAttempt(message.Headers), ErrorClass: fmt.Sprintf("%T", handleErr), Error: handleErr.Error(), FailedAt: time.Now().UTC(),
+								})
+								if marshalErr != nil {
+									log.Printf("order-saga recovery DLQ record encode failed topic=%s partition=%d offset=%d: %v", cfg.Subject, message.Partition, message.Offset, marshalErr)
+									return
+								}
 								writer := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: deadLetterTopic, Balancer: &kafka.Hash{}, WriteTimeout: 5 * time.Second}
 								writeCtx, cancel := context.WithTimeout(context.WithoutCancel(genCtx), 5*time.Second)
-								_ = writer.WriteMessages(writeCtx, kafka.Message{Key: message.Key, Value: payload, Headers: message.Headers})
+								dlqErr := writer.WriteMessages(writeCtx, kafka.Message{Key: message.Key, Value: payload, Headers: message.Headers})
 								cancel()
 								_ = writer.Close()
+								if dlqErr != nil {
+									log.Printf("order-saga recovery DLQ publish failed topic=%s partition=%d offset=%d: %v", cfg.Subject, message.Partition, message.Offset, dlqErr)
+									return
+								}
 								sharedmetrics.IncKafkaDLQ(deadLetterTopic)
 								log.Printf("order-saga recovery moved to DLQ topic=%s dead_letter_topic=%s error=%v", cfg.Subject, deadLetterTopic, handleErr)
 							}
@@ -273,6 +298,11 @@ func (b *broker) runExplicitConsumerGroup(ctx context.Context, cfg config.PullCo
 			workers.Wait()
 		})
 	}
+}
+
+func recoveryFailureCanRetry(err error, attempts int) bool {
+	var permanent resilience.PermanentError
+	return err != nil && !errors.As(err, &permanent) && attempts < resilience.DefaultRetryPolicy.MaxAttempts
 }
 
 // ensureRecoveryTopic closes the startup race between Kafka topic provisioning

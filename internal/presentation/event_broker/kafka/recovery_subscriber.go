@@ -11,6 +11,8 @@ import (
 	"github.com/ofm-microservices/ofm-common/pkg/logging"
 	"github.com/ofm-microservices/ofm-common/pkg/migration/events"
 	"github.com/ofm-microservices/ofm-common/pkg/resilience"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"order-saga-service/config"
 	app "order-saga-service/internal/application"
 )
@@ -40,7 +42,7 @@ func (s *recoverySubscriber) Subscribe(ctx context.Context) error {
 	err := s.broker.RunPullConsumer(ctx, config.PullConsumerConfig{
 		Subject:           s.cfg.RecoveryTopic,
 		GroupID:           s.cfg.RecoveryGroup,
-		DeadLetterSubject: s.cfg.DeadLetterTopic,
+		DeadLetterSubject: s.cfg.RecoveryGroup + ".dead-letter",
 	}, s.handle)
 	if err != nil {
 		s.log.Error("order-saga recovery Kafka consumer stopped",
@@ -90,7 +92,10 @@ func (s *recoverySubscriber) handle(ctx context.Context, _ string, raw []byte) e
 			logging.String("package_id", p.PackageID),
 			logging.Err(err),
 		)
-		if errors.Is(err, app.ErrSelfOrderNotAllowed) {
+		// Missing auth credentials or a self-order can never become valid by
+		// retrying this immutable recovery command. Send these business failures
+		// directly to the dead-letter topic so they cannot hold up later orders.
+		if errors.Is(err, app.ErrSelfOrderNotAllowed) || errors.Is(err, app.ErrInvalidOrderSnapshot) || status.Code(err) == codes.NotFound {
 			return resilience.Permanent(err)
 		}
 		return err

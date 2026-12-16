@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 
@@ -166,6 +167,7 @@ func (r *testSteps) UpdateStatus(context.Context, string, string, string) error 
 
 type testOrders struct {
 	lifecycleSnapshot       *OrderLifecycleSnapshot
+	createDraftErr          error
 	markCompletedCalls      []MarkOrderCompletedCommand
 	markPaymentFailedCalls  []MarkPaymentFailedCommand
 	markReleaseFailedCalls  []MarkReleaseFailedCommand
@@ -179,7 +181,7 @@ type testOrders struct {
 }
 
 func (r *testOrders) CreateDraftOrder(context.Context, CreateDraftOrderCommand) (*CreateDraftOrderResult, error) {
-	return nil, nil
+	return nil, r.createDraftErr
 }
 func (r *testOrders) GetOrderPaymentSnapshot(context.Context, string) (*OrderPaymentSnapshot, error) {
 	return nil, nil
@@ -691,6 +693,153 @@ func (c *testGigClient) GetOrderStartSnapshot(context.Context, string, string) (
 			{ID: "q-1", Text: "What do you need built?", SortOrder: 1},
 		},
 	}, nil
+}
+
+type unavailableGigSnapshotClient struct{ calls int }
+
+func (c *unavailableGigSnapshotClient) GetOrderStartSnapshot(context.Context, string, string) (*OrderStartSnapshot, error) {
+	c.calls++
+	return nil, context.DeadlineExceeded
+}
+
+type replayedStartOrderSessions struct {
+	testSessions
+	stored domain.Session
+}
+
+func (r *replayedStartOrderSessions) Create(context.Context, domain.Session) (*domain.Session, error) {
+	return nil, errors.New(`duplicate key value violates unique constraint "order_saga_sessions_pkey"`)
+}
+
+func (r *replayedStartOrderSessions) GetByID(context.Context, string) (*domain.Session, error) {
+	return &r.stored, nil
+}
+
+type startOrderSpy struct {
+	testOrders
+	created int
+}
+
+func (r *startOrderSpy) CreateDraftOrder(context.Context, CreateDraftOrderCommand) (*CreateDraftOrderResult, error) {
+	r.created++
+	return nil, nil
+}
+
+func TestStartOrderRecoveryPublishesChatWhenDraftWriteErrorsAfterOrderPersisted(t *testing.T) {
+	logger, err := logging.New("order-saga-service", "test", "error")
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	orders := &testOrders{
+		createDraftErr: errors.New("rpc error: code = Unknown desc = order not found"),
+		lifecycleSnapshot: &OrderLifecycleSnapshot{
+			OrderID: "order-1", SagaID: "saga-1", BuyerID: "buyer-1", SellerID: "seller-1",
+			GigID: "gig-1", PackageID: "package-1", Status: domain.SessionStatusRequirementsPending,
+		},
+	}
+	broker := &testBroker{}
+	svc, err := New(&testSessions{}, &testSteps{}, &testGigClient{}, &testAuthClient{}, orders,
+		&testPayments{}, broker, config.NATSConfig{ChatCreateSubject: "chat.create"}, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	snapshot := &OrderStartSnapshot{
+		GigID: "gig-1", PackageID: "package-1", SellerID: "seller-1", SellerUsername: "seller",
+		GigTitle: "Logo design", PackageTitle: "Basic", PackageDescription: "One concept",
+		PriceCents: 12000, Currency: "USD", DeliveryDays: 3, GigPublished: true, PackageAvailable: true,
+	}
+	_, err = svc.StartOrder(context.Background(), StartOrderCommand{
+		SagaID: "saga-1", OrderID: "order-1", BuyerID: "buyer-1", BuyerEmail: "buyer@example.test",
+		GigID: "gig-1", PackageID: "package-1", Snapshot: snapshot,
+	})
+	if err != nil {
+		t.Fatalf("StartOrder after persisted draft write: %v", err)
+	}
+	if len(broker.published) != 1 || broker.published[0].subject != "chat.create" {
+		t.Fatalf("published commands = %+v, want chat.create after confirming the persisted order", broker.published)
+	}
+}
+
+func TestStartOrderRecoveryContinuesAfterSessionWasCommittedByPreviousAttempt(t *testing.T) {
+	logger, err := logging.New("order-saga-service", "test", "error")
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	snapshot := &OrderStartSnapshot{
+		GigID: "gig-1", PackageID: "package-1", SellerID: "seller-1", SellerUsername: "seller",
+		GigTitle: "Logo design", PackageTitle: "Basic", PackageDescription: "One concept",
+		PriceCents: 12000, Currency: "USD", DeliveryDays: 3, GigPublished: true, PackageAvailable: true,
+	}
+	sessions := &replayedStartOrderSessions{stored: domain.Session{
+		SagaID: "saga-1", OrderID: "order-1", BuyerID: "buyer-1", SellerID: "seller-1", SellerUsername: "seller",
+		BuyerEmail: "buyer@example.test", GigID: "gig-1", GigTitle: "Logo design", PackageID: "package-1",
+		PackageTier: "Basic", PackageDescription: "One concept", PackageDeliveryDays: 3,
+		PriceCents: 12000, Currency: "USD",
+	}}
+	orders := &startOrderSpy{}
+	broker := &testBroker{}
+	svc, err := New(sessions, &testSteps{}, &testGigClient{}, &testAuthClient{}, orders, &testPayments{}, broker,
+		config.NATSConfig{ChatCreateSubject: "chat.create"}, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = svc.StartOrder(context.Background(), StartOrderCommand{
+		SagaID: "saga-1", OrderID: "order-1", BuyerID: "buyer-1", BuyerEmail: "buyer@example.test",
+		GigID: "gig-1", PackageID: "package-1", Snapshot: snapshot,
+	})
+	if err != nil {
+		t.Fatalf("StartOrder retry after persisted session: %v", err)
+	}
+	if orders.created != 1 {
+		t.Fatalf("draft order creations = %d, want 1 continuation", orders.created)
+	}
+	if len(broker.published) != 1 || broker.published[0].subject != "chat.create" {
+		t.Fatalf("published commands = %+v, want chat.create after recovery", broker.published)
+	}
+}
+
+func TestStartOrderRecoveryUsesEmbeddedFallbackSnapshotWhileGigServiceIsDown(t *testing.T) {
+	logger, err := logging.New("order-saga-service", "test", "debug")
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	gigs := &unavailableGigSnapshotClient{}
+	snapshot := &OrderStartSnapshot{
+		GigID: "gig-1", PackageID: "package-1", SellerID: "seller-1", SellerUsername: "seller",
+		GigTitle: "Logo design", PackageTitle: "Basic", PackageDescription: "One concept",
+		PriceCents: 12000, Currency: "USD", DeliveryDays: 3, GigPublished: true, PackageAvailable: true,
+		Questions: []OrderStartQuestion{{ID: "question-1", Text: "Reference?", SortOrder: 1}},
+	}
+	svc, err := New(&testSessions{}, &testSteps{}, gigs, &testAuthClient{}, &testOrders{}, &testPayments{}, &testBroker{}, config.NATSConfig{}, logger)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	payload, err := json.Marshal(struct {
+		OrderID    string              `json:"order_id"`
+		SagaID     string              `json:"saga_id"`
+		BuyerID    string              `json:"buyer_id"`
+		BuyerEmail string              `json:"buyer_email"`
+		GigID      string              `json:"gig_id"`
+		PackageID  string              `json:"package_id"`
+		Snapshot   *OrderStartSnapshot `json:"snapshot"`
+	}{"order-1", "saga-1", "buyer-1", "buyer@example.test", "gig-1", "package-1", snapshot})
+	if err != nil {
+		t.Fatalf("marshal fallback recovery payload: %v", err)
+	}
+	var command StartOrderCommand
+	if err := json.Unmarshal(payload, &command); err != nil {
+		t.Fatalf("unmarshal fallback recovery payload: %v", err)
+	}
+	result, err := svc.StartOrder(context.Background(), command)
+	if err != nil {
+		t.Fatalf("StartOrder with fallback snapshot: %v", err)
+	}
+	if gigs.calls != 0 {
+		t.Fatalf("gig snapshot calls = %d, want 0 while using fallback snapshot", gigs.calls)
+	}
+	if result == nil || result.Snapshot == nil || result.Snapshot.GigID != "gig-1" || len(result.Snapshot.Questions) != 1 {
+		t.Fatalf("StartOrder result lost fallback snapshot: %+v", result)
+	}
 }
 
 type testAuthClient struct {

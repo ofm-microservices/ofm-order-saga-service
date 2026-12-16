@@ -123,15 +123,16 @@ type OrderSagaCommand struct {
 // StartOrderCommand is the synchronous order start command accepted by the
 // checkout saga gRPC boundary.
 type StartOrderCommand struct {
-	SagaID         string `json:"saga_id"`
-	OrderID        string `json:"order_id"`
-	BuyerID        string `json:"buyer_id"`
-	BuyerEmail     string `json:"buyer_email"`
-	GigID          string `json:"gig_id"`
-	PackageID      string `json:"package_id"`
-	SellerUsername string `json:"seller_username"`
-	IdempotencyKey string `json:"idempotency_key"`
-	RequestedAt    string `json:"requested_at"`
+	SagaID         string              `json:"saga_id"`
+	OrderID        string              `json:"order_id"`
+	BuyerID        string              `json:"buyer_id"`
+	BuyerEmail     string              `json:"buyer_email"`
+	GigID          string              `json:"gig_id"`
+	PackageID      string              `json:"package_id"`
+	Snapshot       *OrderStartSnapshot `json:"snapshot,omitempty"`
+	SellerUsername string              `json:"seller_username"`
+	IdempotencyKey string              `json:"idempotency_key"`
+	RequestedAt    string              `json:"requested_at"`
 }
 
 // StartOrderResult returns the snapshot needed by the buyer to continue the
@@ -403,29 +404,29 @@ type GetReleaseByOrderResult struct {
 // OrderStartSnapshot contains the authoritative gig/package data required to
 // create the order draft.
 type OrderStartSnapshot struct {
-	GigID              string
-	PackageID          string
-	SellerID           string
-	SellerUsername     string
-	GigTitle           string
-	PictureFileID      string
-	PackageTitle       string
-	PackageDescription string
-	PriceCents         int64
-	Currency           string
-	DeliveryDays       int32
-	RevisionCount      int32
-	GigPublished       bool
-	PackageAvailable   bool
-	Questions          []OrderStartQuestion
+	GigID              string               `json:"gig_id"`
+	PackageID          string               `json:"package_id"`
+	SellerID           string               `json:"seller_id"`
+	SellerUsername     string               `json:"seller_username"`
+	GigTitle           string               `json:"gig_title"`
+	PictureFileID      string               `json:"picture_file_id"`
+	PackageTitle       string               `json:"package_title"`
+	PackageDescription string               `json:"package_description"`
+	PriceCents         int64                `json:"price_cents"`
+	Currency           string               `json:"currency"`
+	DeliveryDays       int32                `json:"delivery_days"`
+	RevisionCount      int32                `json:"revision_count"`
+	GigPublished       bool                 `json:"gig_published"`
+	PackageAvailable   bool                 `json:"package_available"`
+	Questions          []OrderStartQuestion `json:"questions"`
 }
 
 // OrderStartQuestion represents one requirement question in the start
 // snapshot.
 type OrderStartQuestion struct {
-	ID        string
-	Text      string
-	SortOrder int32
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	SortOrder int32  `json:"sort_order"`
 }
 
 // OrderLifecycleSnapshot returns the state required by delivery and completion transitions.
